@@ -986,6 +986,7 @@ impl ToolDispatcher {
             .map_err(|e| anyhow::anyhow!("memory lock: {}", e))?;
         let health = mem.health()?;
         let promoted = mem.promoted_count()?;
+        let alias_conflicts = mem.device_alias_conflicts()?;
         let state = if health.quick_check_ok && health.fts_consistent && !health.migration_degraded
         {
             "ok"
@@ -993,8 +994,25 @@ impl ToolDispatcher {
             "degraded"
         };
 
+        let mut conflict_detail = format!(
+            "Device alias conflicts: {}.",
+            alias_conflicts.len()
+        );
+        if let Some(conflict) = alias_conflicts.first() {
+            let targets = conflict
+                .entries
+                .iter()
+                .map(|entry| format!("#{}->{}", entry.source_memory_id, entry.target_id))
+                .collect::<Vec<_>>()
+                .join(", ");
+            conflict_detail.push_str(&format!(
+                " Example: '{}' -> {}.",
+                conflict.alias, targets
+            ));
+        }
+
         Ok(format!(
-            "Memory status: {}. Rows: {}. FTS rows: {}. FTS consistent: {}. Migration degraded: {}. Promoted memories: {}. Canonical root: {}. Namespace notes: {}. Daily notes: {}. Event logs: {}. Person-scoped memories: {}. Private memories: {}. Restricted memories: {}.",
+            "Memory status: {}. Rows: {}. FTS rows: {}. FTS consistent: {}. Migration degraded: {}. Promoted memories: {}. Canonical root: {}. Namespace notes: {}. Daily notes: {}. Event logs: {}. Person-scoped memories: {}. Private memories: {}. Restricted memories: {}. {}",
             state,
             health.memory_rows,
             health.fts_rows,
@@ -1016,6 +1034,7 @@ impl ToolDispatcher {
             health.person_rows,
             health.private_rows,
             health.restricted_rows,
+            conflict_detail,
         ))
     }
 

@@ -123,6 +123,20 @@ pub struct DeviceAlias {
     pub kind: String,
 }
 
+/// Two or more memories index the same normalized alias to different HA targets.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeviceAliasConflict {
+    pub normalized_alias: String,
+    pub alias: String,
+    pub entries: Vec<DeviceAliasConflictEntry>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeviceAliasConflictEntry {
+    pub source_memory_id: i64,
+    pub target_id: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HouseholdProfileAttribute {
     pub source_memory_id: i64,
@@ -654,6 +668,7 @@ impl Memory {
         backfill_policy_columns(&conn)?;
         rebuild_household_profiles(&conn)?;
         rebuild_device_aliases(&conn)?;
+        log_device_alias_conflicts(&collect_device_alias_conflicts(&conn)?);
         rebuild_household_profile_attributes(&conn)?;
         rebuild_household_rules(&conn)?;
         rebuild_household_notes(&conn)?;
@@ -1127,10 +1142,18 @@ impl Memory {
         }
 
         let mut stmt = self.conn.prepare(
-            "SELECT source_memory_id, alias, target_id, kind
-             FROM device_aliases
-             WHERE normalized_alias = ?1
-             ORDER BY updated_ms DESC, source_memory_id DESC
+            "SELECT da.source_memory_id, da.alias, da.target_id, da.kind
+             FROM device_aliases da
+             JOIN memories m ON m.id = da.source_memory_id
+             WHERE da.normalized_alias = ?1
+             ORDER BY m.evergreen DESC,
+                      CASE m.scope
+                        WHEN 'household' THEN 0
+                        WHEN 'session' THEN 1
+                        WHEN 'person' THEN 2
+                        ELSE 3
+                      END ASC,
+                      da.source_memory_id ASC
              LIMIT 1",
         )?;
         let mut rows = stmt.query([normalized])?;
@@ -1144,6 +1167,11 @@ impl Memory {
             target_id: row.get(2)?,
             kind: row.get(3)?,
         }))
+    }
+
+    /// All normalized aliases that map to more than one distinct Home Assistant target.
+    pub fn device_alias_conflicts(&self) -> Result<Vec<DeviceAliasConflict>> {
+        collect_device_alias_conflicts(&self.conn)
     }
 
     pub fn profile_attributes(
@@ -3491,7 +3519,124 @@ fn upsert_device_alias_from_memory(
             updated_ms
         ],
     )?;
+    if let Some(conflict) =
+        device_alias_conflict_for_normalized(conn, &normalized_alias, &alias)?
+    {
+        log_device_alias_conflicts(&[conflict]);
+    }
     Ok(())
+}
+
+/// Deterministic winner when multiple memories index the same alias:
+/// evergreen memories, then household scope, then lowest `source_memory_id`.
+fn collect_device_alias_conflicts(conn: &Connection) -> Result<Vec<DeviceAliasConflict>> {
+    let mut stmt = conn.prepare(
+        "SELECT da.normalized_alias, da.alias, da.source_memory_id, da.target_id
+         FROM device_aliases da
+         WHERE da.normalized_alias IN (
+             SELECT normalized_alias
+             FROM device_aliases
+             GROUP BY normalized_alias
+             HAVING COUNT(DISTINCT target_id) > 1
+         )
+         ORDER BY da.normalized_alias ASC, da.source_memory_id ASC",
+    )?;
+    let rows = stmt
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, i64>(2)?,
+                row.get::<_, String>(3)?,
+            ))
+        })?
+        .filter_map(|row| row.ok())
+        .collect::<Vec<_>>();
+
+    let mut conflicts = Vec::new();
+    let mut current_key: Option<String> = None;
+    let mut current_alias = String::new();
+    let mut current_entries = Vec::new();
+
+    for (normalized, alias, source_memory_id, target_id) in rows {
+        if current_key.as_deref() != Some(normalized.as_str()) {
+            if current_entries.len() > 1 {
+                conflicts.push(DeviceAliasConflict {
+                    normalized_alias: current_key.clone().unwrap_or_default(),
+                    alias: current_alias.clone(),
+                    entries: std::mem::take(&mut current_entries),
+                });
+            }
+            current_key = Some(normalized);
+            current_alias = alias;
+            current_entries.clear();
+        }
+        current_entries.push(DeviceAliasConflictEntry {
+            source_memory_id,
+            target_id,
+        });
+    }
+    if current_entries.len() > 1 {
+        conflicts.push(DeviceAliasConflict {
+            normalized_alias: current_key.unwrap_or_default(),
+            alias: current_alias,
+            entries: current_entries,
+        });
+    }
+
+    Ok(conflicts)
+}
+
+fn device_alias_conflict_for_normalized(
+    conn: &Connection,
+    normalized_alias: &str,
+    alias: &str,
+) -> Result<Option<DeviceAliasConflict>> {
+    let mut stmt = conn.prepare(
+        "SELECT source_memory_id, target_id
+         FROM device_aliases
+         WHERE normalized_alias = ?1
+         ORDER BY source_memory_id ASC",
+    )?;
+    let entries = stmt
+        .query_map([normalized_alias], |row| {
+            Ok(DeviceAliasConflictEntry {
+                source_memory_id: row.get(0)?,
+                target_id: row.get(1)?,
+            })
+        })?
+        .filter_map(|row| row.ok())
+        .collect::<Vec<_>>();
+    let distinct_targets = entries
+        .iter()
+        .map(|entry| entry.target_id.as_str())
+        .collect::<std::collections::BTreeSet<_>>()
+        .len();
+    if distinct_targets <= 1 {
+        return Ok(None);
+    }
+    Ok(Some(DeviceAliasConflict {
+        normalized_alias: normalized_alias.to_string(),
+        alias: alias.to_string(),
+        entries,
+    }))
+}
+
+fn log_device_alias_conflicts(conflicts: &[DeviceAliasConflict]) {
+    for conflict in conflicts {
+        let targets = conflict
+            .entries
+            .iter()
+            .map(|entry| format!("memory #{} -> {}", entry.source_memory_id, entry.target_id))
+            .collect::<Vec<_>>()
+            .join("; ");
+        tracing::warn!(
+            normalized_alias = %conflict.normalized_alias,
+            alias = %conflict.alias,
+            targets = %targets,
+            "device alias maps to multiple Home Assistant targets; resolving with evergreen > household scope > lowest memory id"
+        );
+    }
 }
 
 fn household_profile_from_memory(_kind: &str, content: &str) -> Option<(String, &'static str)> {
@@ -11138,6 +11283,70 @@ mod tests {
         let alias = mem.device_alias("playroom lights").unwrap().unwrap();
         assert_eq!(alias.target_id, "light.playroom");
         assert_eq!(alias.kind, "light");
+    }
+
+    #[test]
+    fn device_alias_conflicting_targets_resolve_deterministically() {
+        let mem = temp_memory();
+        let id_a = mem
+            .store("fact", "Living room lights maps to light.living_room_a")
+            .unwrap();
+        let id_b = mem
+            .store("fact", "Living room lights maps to light.living_room_b")
+            .unwrap();
+
+        let first = mem.device_alias("living room lights").unwrap().unwrap();
+        let expected_id = id_a.min(id_b);
+        let expected_target = if id_a < id_b {
+            "light.living_room_a"
+        } else {
+            "light.living_room_b"
+        };
+        assert_eq!(first.source_memory_id, expected_id);
+        assert_eq!(first.target_id, expected_target);
+
+        mem.update_managed(
+            id_b,
+            "Living room lights maps to light.living_room_b",
+            None,
+        )
+        .unwrap();
+
+        let second = mem.device_alias("living room lights").unwrap().unwrap();
+        assert_eq!(second.source_memory_id, first.source_memory_id);
+        assert_eq!(second.target_id, first.target_id);
+    }
+
+    #[test]
+    fn device_alias_evergreen_wins_over_newer_non_evergreen() {
+        let mem = temp_memory();
+        mem.store("fact", "Kitchen light maps to light.kitchen_new")
+            .unwrap();
+        mem.store_evergreen("fact", "Kitchen light maps to light.kitchen_canonical")
+            .unwrap();
+
+        let alias = mem.device_alias("kitchen light").unwrap().unwrap();
+        assert_eq!(alias.target_id, "light.kitchen_canonical");
+    }
+
+    #[test]
+    fn device_alias_conflicts_are_detected() {
+        let mem = temp_memory();
+        mem.store("fact", "Living room lights maps to light.living_room_a")
+            .unwrap();
+        mem.store("fact", "Living room lights maps to light.living_room_b")
+            .unwrap();
+
+        let conflicts = mem.device_alias_conflicts().unwrap();
+        assert_eq!(conflicts.len(), 1);
+        assert_eq!(conflicts[0].normalized_alias, "living room lights");
+        let targets: std::collections::BTreeSet<_> = conflicts[0]
+            .entries
+            .iter()
+            .map(|entry| entry.target_id.as_str())
+            .collect();
+        assert!(targets.contains("light.living_room_a"));
+        assert!(targets.contains("light.living_room_b"));
     }
 
     #[test]
